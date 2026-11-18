@@ -1,8 +1,86 @@
 use std::fs;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::time::Instant;
+use std::path::Path;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
+
+pub const EXPERIMENTS_CSV_PATH: &str = "./artifacts/fashion_mnist_guide/experiments_log.csv";
+const EXPERIMENTS_CSV_HEADER: &str = "timestamp,stage,model,method,config,accuracy,loss,eval_ms,size_kb";
+
+fn utc_timestamp() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let (hour, minute, second) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + if month <= 2 { 1 } else { 0 };
+
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn csv_field(value: &str) -> String {
+    if value.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
+    }
+}
+
+pub fn file_size_kb(path: impl AsRef<Path>) -> f64 {
+    fs::metadata(path)
+        .map(|m| m.len() as f64 / 1024.0)
+        .unwrap_or(0.0)
+}
+
+pub fn log_experiment_csv(
+    stage: &str,
+    model_name: &str,
+    method: &str,
+    precision_or_cfg: &str,
+    accuracy: f64,
+    loss: f64,
+    eval_ms: f64,
+    size_kb: f64,
+) -> std::io::Result<()> {
+    let path = Path::new(EXPERIMENTS_CSV_PATH);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let needs_header = fs::metadata(path).map(|m| m.len() == 0).unwrap_or(true);
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+
+    if needs_header {
+        writeln!(file, "{EXPERIMENTS_CSV_HEADER}")?;
+    }
+
+    writeln!(
+        file,
+        "{},{},{},{},{},{:.6},{:.6},{:.3},{:.2}",
+        utc_timestamp(),
+        csv_field(stage),
+        csv_field(model_name),
+        csv_field(method),
+        csv_field(precision_or_cfg),
+        accuracy,
+        loss,
+        eval_ms,
+        size_kb,
+    )
+}
 
 #[derive(Serialize)]
 pub struct Hyperparameters {
