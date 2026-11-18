@@ -10,9 +10,9 @@
     "seed": 4021
   },
   "results": {
-    "training_time_seconds": 153.18655,
-    "final_valid_accuracy": 0.9145,
-    "final_valid_loss": 0.23541197177171708
+    "training_time_seconds": 167.7780491,
+    "final_valid_accuracy": 0.8644,
+    "final_valid_loss": 0.366807199382782
   },
-  "model_path": "./artifacts/fashion_mnist_guide/model"
+  "model_path": "./artifacts/fashion_mnist_guide/teacher_model"
 }

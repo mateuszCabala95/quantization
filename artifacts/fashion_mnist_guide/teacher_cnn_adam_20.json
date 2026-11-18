@@ -10,9 +10,9 @@
     "seed": 4021
   },
   "results": {
-    "training_time_seconds": 197.2976495,
-    "final_valid_accuracy": 0.9224,
-    "final_valid_loss": 0.23175293936729432
+    "training_time_seconds": 240.3372809,
+    "final_valid_accuracy": 0.918,
+    "final_valid_loss": 0.22622057747840882
   },
   "model_path": "./artifacts/fashion_mnist_guide/model"
 }
