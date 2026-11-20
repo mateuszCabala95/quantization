@@ -7,7 +7,7 @@ Pułapka Endianness: Wyjaśnij dlaczego format IDX wymusza układ Big-Endian i j
 Układ Payloadu (Data Layout): Jak fizycznie na dysku ułożone są wielowymiarowe macierze (np. 60 000 obrazów, z których każdy ma wymiar 28x28). W jaki sposób wyliczyć offsety dla poszczególnych wierszy i obrazów.
 Wskazówki I/O: Na co uważać projektując taki parser pod kątem systemowym, aby nie zadusić dysku i sprawnie zarządzać pamięcią.
 
-DeepSeek v4 Pro:
+DeepSeek v4 Pro/Gemini 3.1 Pro:
 SYSTEM ROLE & CONTEXT:
 You are an expert Weight-Space Programming Agent specializing in deep learning parameter optimization. Your task is to directly optimize the weights and biases of the first convolutional layer (`conv1`) of a `TeacherCNN` model trained on Fashion-MNIST, without relying on gradient-based backpropagation.
 
@@ -42,3 +42,33 @@ STRICT OUTPUT CONSTRAINTS:
 - The `bias` array MUST contain exactly 64 elements.
 
 INPUT PAYLOAD TO OPTIMIZE:
+
+Gemini Hydrogen:
+Wciel się w rolę Senior ML Systems Engineera specjalizującego się w optymalizacji niskopoziomowej i kompresji głębokich sieci neuronowych. Wyjaśnij mi dogłębnie — z perspektywy architektury sprzętu, organizacji pamięci oraz algebry tensorów — różnice między **unstructured pruning** a **structured pruning**.
+
+Przyjmij jako punkt odniesienia klasyczną sieć CNN (2 warstwy konwolucyjne + 2 warstwy w pełni połączone `Linear` w `FP32`) uruchamianą na standardowych backendach obliczeniowych (CPU z wektoryzacją SIMD oraz GPU poprzez standardowe kernele gęste / WGPU).
+
+Opracuj analizę w oparciu o następujące obszary:
+
+1. **Reprezentacja w pamięci i modyfikacja grafu obliczeniowego:**
+   - Pokaż na konkretnym przykładzie wymiarów tensorów (`[out_channels, in_channels, kH, kW]` oraz `[out_features, in_features]`), co dokładnie dzieje się z danymi w pamięci w obu podejściach.
+   - Wyjaśnij problem propagacji zależności między warstwami (*channel coupling*) w structured pruningu — w tym jak usunięcie filtrów wyjściowych w ostatniej warstwie `Conv2d` wymusza fizyczne przycięcie wymiarów wejściowych w warstwie `Linear` po operacji `Flatten` (oraz jak wpływa to na warstwy normalizacyjne i połączenia rezydualne).
+
+2. **Teoretyczne FLOPs vs. rzeczywiste opóźnienie (*wall-clock latency*):**
+   - Wyjaśnij, dlaczego 90% rzadkości (*sparsity*) w *unstructured pruning* często nie daje żadnego przyspieszenia (lub wręcz spowalnia inferencję) na standardowych bibliotekach GEMM/BLAS. Opisz wpływ na *cache locality*, przepustowość pamięci (*memory-bound* vs *compute-bound*) oraz narzut instrukcji sterujących.
+   - Wskaż, jakie formaty przechowywania danych i mechanizmy sprzętowe są wymagane, aby *unstructured* lub *semi-structured pruning* przyniósł realny zysk (np. formaty CSR/CSC, Block-Sparse, sprzętowe wsparcie *2:4 N:M sparsity* na Tensor Cores).
+   - Pokaż, dlaczego *structured pruning* daje natychmiastowy zysk wydajnościowy na każdym standardowym backendzie bez pisania dedykowanych kerneli.
+
+3. **Kryteria doboru wag i dynamika dotrenowania (*Fine-tuning*):**
+   - Porównaj metody oceny istotności parametrów: *magnitude-based* (wartość bezwzględna, norma $L_1$/$L_2$ filtrów) kontra metody oparte na gradiencie i krzywiźnie funkcji straty (rozwinięcie Taylora pierwszego/drugiego rzędu, macierz Hessjana / OBD / OBS).
+   - Opisz różnice w procesie *fine-tuningu*: konieczność utrzymywania binarnej maski po każdym kroku optymalizatora (np. problem momentum w Adamie nadpisującego wyzerowane wagi w *Iterative Magnitude Pruning*) vs. klasyczny retraining fizycznie mniejszej sieci po *structured pruningu*.
+   - Odnieś się krótko do *Lottery Ticket Hypothesis* oraz różnic we wrażliwości wczesnych warstw konwolucyjnych względem prze parametryzowanych warstw gęstych.
+
+4. **Kompatybilność z dalszym pipeline'em kompresji (Kwantyzacja `int8` i serializacja):**
+   - Jak *unstructured pruning* wpływa na rozmiar pliku po kompresji bezstratnej (np. Zstd) względem fizycznie mniejszych tensorów po *structured pruningu*?
+   - Na co należy uważać, łącząc pruning z kwantyzacją do `int8` (różnica między kwantyzacją symetryczną a asymetryczną — ryzyko mapowania zera z `FP32` na niezerowy `zero_point` w `int8` i utraty rzadkości).
+
+**Wymagania dotyczące formatu odpowiedzi:**
+- Unikaj ogólników i wprowadzeń dla początkujących — pisz precyzyjnym językiem inżynierskim.
+- Użyj prostych diagramów tekstowych (ASCII) ilustrujących układ wag w tensorze oraz macierzy przed i po obu typach przycinania.
+- Zestaw główne kompromisy (rozmiar dyskowy, zużycie RAM/VRAM, rzeczywiste latency, trudność implementacji, spadek accuracy, wymagania sprzętowe) w tabeli porównawczej.
