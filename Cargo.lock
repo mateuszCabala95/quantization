@@ -6852,7 +6852,9 @@ version = "0.1.0"
 dependencies = [
  "burn",
  "model_core",
+ "rmp-serde",
  "serde",
+ "serde_bytes",
  "serde_json",
  "zstd 0.13.5",
 ]
