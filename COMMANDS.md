@@ -76,6 +76,27 @@ cargo run --release --bin trainer -- `
 
 Obsługiwane nazwy warstw to `conv1`, `conv2`, `linear1`, `linear2` oraz `fc2`.
 
+## Global unstructured pruning
+
+Uruchom serię pruningów `50%`, `75%`, `85%`, `90%` i `95%`
+z one-shot ewaluacją i fine-tuningiem:
+
+```powershell
+cargo run --release --bin prune_experiment
+```
+
+Wyniki zostaną zapisane w:
+
+```text
+artifacts/metrics/pruning_results.json
+artifacts/metrics/pruning_weight_distributions.json
+artifacts/checkpoints/pruned_50_ft.mpk
+artifacts/checkpoints/pruned_75_ft.mpk
+artifacts/checkpoints/pruned_85_ft.mpk
+artifacts/checkpoints/pruned_90_ft.mpk
+artifacts/checkpoints/pruned_95_ft.mpk
+```
+
 ## Log eksperymentów
 
 Wyniki `TeacherCNN` i `StudentCNN` są dopisywane do:
