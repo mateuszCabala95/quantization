@@ -26,3 +26,7 @@ desktop.ini
 /artifacts/**/*
 !/artifacts/**/
 !/artifacts/**/teacher_cnn_*_*.json
+
+# Python
+__pycache__/
+.ipynb_checkpoints/
