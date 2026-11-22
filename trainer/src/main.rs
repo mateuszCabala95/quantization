@@ -1,524 +1,434 @@
-pub mod constants;
-pub mod dataset;
-pub mod batcher;
-pub mod logger;
-pub mod weight_exporter;
+//! `trainer`: trains and evaluates the Fashion-MNIST classifiers.
+//!
+//! Modes, in order of precedence (see `COMMANDS.md`):
+//!
+//! 1. `--train-student`: train `StudentCNN` and record its FP32 baseline,
+//! 2. `--eval-only`: evaluate the saved teacher before and after the `fc2`
+//!    replacement (only when the teacher checkpoint exists),
+//! 3. `--compare [--model M] [--weights W]`: compare a saved teacher with the
+//!    same model after loading one layer from JSON,
+//! 4. otherwise: train `TeacherCNN`, optionally exporting a layer with
+//!    `--export-layer L [--output O]`.
 
-use burn::data::dataloader::{DataLoader, DataLoaderBuilder};
-use burn::module::Module;
-use burn::nn::loss::CrossEntropyLossConfig;
-use burn::optim::{
-    AdamConfig,
-    decay::WeightDecayConfig,
-    lr_scheduler::module_lr_scheduler::ModuleLrSchedulerConfig,
-};
-use burn::prelude::{Device, Tensor};
-use burn::train::metric::{AccuracyMetric, IterationSpeedMetric, LossMetric};
-use burn::train::{Learner, SupervisedTraining};
-use std::sync::Arc;
-use std::time::Instant;
-use std::{fs, io::Write};
+use std::fs;
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use burn::prelude::Device;
 use model_core::model::{StudentCNN, TeacherCNN};
-use crate::dataset::FashionMnistDataset;
-use crate::batcher::FashionMnistBatcher;
-use model_core::FashionMnistBatch;
-use crate::constants::{BATCH_SIZE, EPOCH_NUMBER, LEARNING_RATE, SEED, WORKERS};
-use crate::logger::{ExperimentLogger, file_size_kb, log_experiment_csv};
+use trainer::constants::{
+    BURN_CHECKPOINT_EXTENSION, GUIDE_ARTIFACT_DIR, STUDENT_MODEL_NAME, TEACHER_MODEL_NAME, data_dir,
+};
+use trainer::experiment::{load_model, load_teacher, save_model, test_loader, train_loader};
+use trainer::logger::{
+    ExperimentLogger, ExperimentRecord, Hyperparameters, file_size_kb, log_experiment_csv,
+};
+use trainer::training::{
+    confusion_matrix, evaluate_classifier, evaluate_timed, save_confusion_matrix, train_supervised,
+};
+use trainer::weight_exporter;
 
-fn export_options() -> Option<(String, String)> {
-    let mut args = std::env::args().skip(1);
-    let mut layer = None;
-    let mut output = None;
+const DEFAULT_EXPORT_OUTPUT: &str = "./artifacts/layer_weights.json";
+const DEFAULT_COMPARE_WEIGHTS: &str = "./artifacts/conv1.json";
+const FC2_INPUT_FILE: &str = "fc2_input.json";
+const FC2_OPTIMIZED_FILE: &str = "fc2_llm_optimized.json";
+const CSV_ERROR: &str = "Nie udało się zapisać wyniku do experiments_log.csv";
 
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--export-layer" => layer = args.next(),
-            "--output" => output = args.next(),
-            _ => {}
+/// Path of a file inside the guide artifact directory.
+fn artifact(name: &str) -> String {
+    format!("{GUIDE_ARTIFACT_DIR}/{name}")
+}
+
+/// File Burn writes for a checkpoint path given without an extension.
+fn checkpoint_file(model_path: &str) -> String {
+    format!("{model_path}.{BURN_CHECKPOINT_EXTENSION}")
+}
+
+// --- Command line -------------------------------------------------------------
+
+#[derive(Debug, PartialEq)]
+struct ExportOptions {
+    layer: String,
+    output: String,
+}
+
+#[derive(Debug, PartialEq)]
+struct CompareOptions {
+    model: String,
+    weights: String,
+}
+
+#[derive(Debug, PartialEq)]
+struct Cli {
+    train_student: bool,
+    eval_only: bool,
+    compare: Option<CompareOptions>,
+    export: Option<ExportOptions>,
+}
+
+impl Cli {
+    /// Parses the arguments that follow the program name.
+    ///
+    /// Each option group scans the arguments on its own and ignores what it
+    /// does not know, so the groups can be mixed freely on one command line.
+    fn parse(args: &[String]) -> Self {
+        let has_flag = |flag: &str| args.iter().any(|arg| arg == flag);
+        Self {
+            train_student: has_flag("--train-student"),
+            eval_only: has_flag("--eval-only"),
+            compare: Self::compare_options(args),
+            export: Self::export_options(args),
         }
     }
 
-    layer.map(|layer| {
-        (
-            layer,
-            output.unwrap_or_else(|| "./artifacts/layer_weights.json".to_string()),
-        )
-    })
-}
+    fn export_options(args: &[String]) -> Option<ExportOptions> {
+        let mut args = args.iter();
+        let mut layer = None;
+        let mut output = None;
 
-fn compare_options() -> Option<(String, String)> {
-    let mut args = std::env::args().skip(1);
-    let mut model = None;
-    let mut weights = None;
-    let mut compare = false;
-
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--compare" => compare = true,
-            "--model" => model = args.next(),
-            "--weights" => weights = args.next(),
-            _ => {}
-        }
-    }
-
-    if compare {
-        Some((
-            model.unwrap_or_else(|| "./artifacts/fashion_mnist_guide/teacher_model.bpk".to_string()),
-            weights.unwrap_or_else(|| "./artifacts/conv1.json".to_string()),
-        ))
-    } else {
-        None
-    }
-}
-
-fn eval_only_requested() -> bool {
-    std::env::args().skip(1).any(|arg| arg == "--eval-only")
-}
-
-fn train_student_requested() -> bool {
-    std::env::args().skip(1).any(|arg| arg == "--train-student")
-}
-
-fn train_loader(
-    data_dir: &std::path::Path,
-) -> Arc<dyn DataLoader<FashionMnistBatch>> {
-    let train_dataset = FashionMnistDataset::new(
-        data_dir.join("train-images-idx3-ubyte"),
-        data_dir.join("train-labels-idx1-ubyte"),
-    )
-    .expect("Cannot find training set.");
-
-    DataLoaderBuilder::new(FashionMnistBatcher::new())
-        .batch_size(BATCH_SIZE)
-        .shuffle(SEED)
-        .num_workers(WORKERS)
-        .build(train_dataset)
-}
-
-fn validation_loader(
-    data_dir: &std::path::Path,
-) -> Arc<dyn DataLoader<FashionMnistBatch>> {
-    let valid_dataset = FashionMnistDataset::new(
-        data_dir.join("t10k-images-idx3-ubyte"),
-        data_dir.join("t10k-labels-idx1-ubyte"),
-    )
-    .expect("Cannot find validation set.");
-
-    DataLoaderBuilder::new(FashionMnistBatcher::new())
-        .batch_size(BATCH_SIZE)
-        .num_workers(WORKERS)
-        .build(valid_dataset)
-}
-
-trait Classifier {
-    fn logits(&self, images: Tensor<4>) -> Tensor<2>;
-}
-
-impl Classifier for TeacherCNN {
-    fn logits(&self, images: Tensor<4>) -> Tensor<2> {
-        self.forward(images)
-    }
-}
-
-impl Classifier for StudentCNN {
-    fn logits(&self, images: Tensor<4>) -> Tensor<2> {
-        self.forward(images)
-    }
-}
-
-/// Returns `(accuracy, loss, eval_ms)`.
-fn evaluate_timed<M: Classifier>(
-    model: &M,
-    dataloader: Arc<dyn DataLoader<FashionMnistBatch>>,
-    device: &Device,
-) -> Result<(f64, f64, f64), Box<dyn std::error::Error>> {
-    let start = Instant::now();
-    let (accuracy, loss) = evaluate(model, dataloader, device)?;
-    Ok((accuracy, loss, start.elapsed().as_secs_f64() * 1000.0))
-}
-
-fn evaluate<M: Classifier>(
-    model: &M,
-    dataloader: Arc<dyn DataLoader<FashionMnistBatch>>,
-    device: &Device,
-) -> Result<(f64, f64), Box<dyn std::error::Error>> {
-    let mut total_loss = 0.0;
-    let mut correct_predictions = 0;
-    let mut total_samples = 0;
-    let loss_fn = CrossEntropyLossConfig::new().init(device);
-
-    for batch in dataloader.iter() {
-        let batch = batch?;
-        let images = batch.images.to_device(device);
-        let targets = batch.targets.to_device(device);
-
-        let logits = model.logits(images);
-        let loss = loss_fn.forward(logits.clone(), targets.clone());
-
-        let preds = logits.argmax(1).squeeze();
-        let correct = preds
-            .equal(targets.clone())
-            .int()
-            .sum()
-            .into_scalar::<i64>() as usize;
-
-        let batch_size = targets.dims()[0];
-        total_loss += (loss.into_scalar::<f32>() as f64) * (batch_size as f64);
-        correct_predictions += correct;
-        total_samples += batch_size;
-    }
-
-    if total_samples == 0 {
-        return Err("Validation data loader produced no samples".into());
-    }
-
-    let avg_loss = total_loss / (total_samples as f64);
-    let accuracy = (correct_predictions as f64) / (total_samples as f64);
-
-    if !accuracy.is_finite() || !avg_loss.is_finite() {
-        return Err(format!(
-            "Validation metrics are not finite: accuracy={accuracy}, loss={avg_loss}"
-        )
-        .into());
-    }
-
-    Ok((accuracy, avg_loss))
-}
-
-fn confusion_matrix<M: Classifier>(
-    model: &M,
-    dataloader: Arc<dyn DataLoader<FashionMnistBatch>>,
-    device: &Device,
-) -> Result<[[usize; 10]; 10], Box<dyn std::error::Error>> {
-    let mut matrix = [[0usize; 10]; 10];
-
-    for batch in dataloader.iter() {
-        let batch = batch?;
-        let logits = model.logits(batch.images.to_device(device));
-        let predictions = logits.argmax(1).squeeze::<1>().try_to_vec_as::<i64>()?;
-        let targets = batch.targets.to_device(device).try_to_vec_as::<i64>()?;
-
-        for (target, prediction) in targets.into_iter().zip(predictions) {
-            if !(0..10).contains(&target) || !(0..10).contains(&prediction) {
-                return Err("Model produced a class outside the range 0..9".into());
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--export-layer" => layer = args.next().cloned(),
+                "--output" => output = args.next().cloned(),
+                _ => {}
             }
-            matrix[target as usize][prediction as usize] += 1;
         }
+
+        layer.map(|layer| ExportOptions {
+            layer,
+            output: output.unwrap_or_else(|| DEFAULT_EXPORT_OUTPUT.to_string()),
+        })
     }
 
-    Ok(matrix)
+    fn compare_options(args: &[String]) -> Option<CompareOptions> {
+        let mut args = args.iter();
+        let mut model = None;
+        let mut weights = None;
+        let mut compare = false;
+
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--compare" => compare = true,
+                "--model" => model = args.next().cloned(),
+                "--weights" => weights = args.next().cloned(),
+                _ => {}
+            }
+        }
+
+        compare.then(|| CompareOptions {
+            model: model.unwrap_or_else(|| checkpoint_file(&artifact(TEACHER_MODEL_NAME))),
+            weights: weights.unwrap_or_else(|| DEFAULT_COMPARE_WEIGHTS.to_string()),
+        })
+    }
 }
 
-fn save_confusion_matrix(
-    path: &std::path::Path,
-    matrix: &[[usize; 10]; 10],
-) -> Result<(), Box<dyn std::error::Error>> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cli = Cli::parse(&args);
+    let data_dir = data_dir();
+
+    if cli.train_student {
+        return train_student(&data_dir);
     }
-    let mut file = fs::File::create(path)?;
-    writeln!(file, "actual\\predicted,0,1,2,3,4,5,6,7,8,9")?;
-    for (actual, row) in matrix.iter().enumerate() {
-        writeln!(
-            file,
-            "{actual},{}",
-            row.iter()
-                .map(usize::to_string)
-                .collect::<Vec<_>>()
-                .join(",")
-        )?;
+    // Without a saved teacher there is nothing to evaluate, so the request
+    // falls through to the modes below.
+    if cli.eval_only && Path::new(&checkpoint_file(&artifact(TEACHER_MODEL_NAME))).exists() {
+        return evaluate_saved_teacher(&data_dir);
     }
-    Ok(())
+    if let Some(options) = &cli.compare {
+        return compare_layer_weights(&data_dir, options);
+    }
+    train_teacher(&data_dir, cli.export.as_ref())
 }
 
-fn train_student(data_dir: &std::path::Path, artifact_dir: &str) {
+// --- Modes --------------------------------------------------------------------
+
+/// Trains `StudentCNN`, saves it and records its FP32 baseline.
+fn train_student(data_dir: &Path) -> Result<()> {
     let device = Device::default().autodiff();
-    let training_dir = format!("{artifact_dir}/student_training_work");
+    let hyperparameters = Hyperparameters::default();
+    let training_dir = artifact("student_training_work");
+    let model_path = artifact(STUDENT_MODEL_NAME);
 
     let mut logger = ExperimentLogger::new(
         "student_cnn_adam",
-        artifact_dir,
-        EPOCH_NUMBER,
-        BATCH_SIZE,
-        LEARNING_RATE,
-        "Adam",
-        WORKERS,
-        SEED,
-        format!("{:?}", device),
+        GUIDE_ARTIFACT_DIR,
+        hyperparameters.clone(),
+        format!("{device:?}"),
     );
-
-    let model = StudentCNN::init(&device);
-    let optimizer = AdamConfig::new()
-        .with_weight_decay(Some(WeightDecayConfig::new(1e-4)))
-        .init();
-    let scheduler = ModuleLrSchedulerConfig::new(LEARNING_RATE.into())
-        .init()
-        .expect("Cannot create scheduler");
-
-    let training = SupervisedTraining::new(
-        &training_dir,
-        train_loader(data_dir),
-        validation_loader(data_dir),
-    )
-        .metric_train_numeric(AccuracyMetric::new())
-        .metric_valid_numeric(AccuracyMetric::new())
-        .metric_train_numeric(LossMetric::new())
-        .metric_valid_numeric(LossMetric::new())
-        .metric_valid_numeric(IterationSpeedMetric::new())
-        .num_epochs(EPOCH_NUMBER);
+    let train = train_loader(data_dir).context("Cannot find training set.")?;
+    let validation = test_loader(data_dir).context("Cannot find validation set.")?;
 
     logger.start();
-    let model_trained = training.launch(Learner::new(model, optimizer, scheduler));
+    let trained = train_supervised(
+        StudentCNN::init(&device),
+        &hyperparameters,
+        &training_dir,
+        train,
+        validation.clone(),
+    )?;
+    save_model(&trained, Path::new(&model_path)).context("Cannot save student model")?;
 
-    let model_path = format!("{artifact_dir}/student_model");
-    model_trained
-        .model
-        .save_file(&model_path)
-        .expect("Cannot save student model");
-
-    // Evaluate the saved artifact on a non-autodiff device so eval_ms reflects pure inference.
+    // The saved artifact is evaluated on a non-autodiff device, so that
+    // `eval_ms` reflects pure inference.
     let eval_device = Device::default();
-    let student = StudentCNN::init(&eval_device).load_file(&model_path);
-    let (accuracy, loss, eval_ms) =
-        evaluate_timed(&student, validation_loader(data_dir), &eval_device)
-            .expect("Cannot evaluate student on validation dataset");
-    let size_kb = file_size_kb(format!("{model_path}.bpk"));
-    let matrix = confusion_matrix(&student, validation_loader(data_dir), &eval_device)
-        .expect("Cannot calculate student confusion matrix");
-    let student_artifacts = std::path::Path::new(artifact_dir).join("student_training");
+    let student = load_model(StudentCNN::init(&eval_device), Path::new(&model_path))?;
+    let eval = evaluate_timed(&student, validation.clone(), &eval_device)
+        .context("Cannot evaluate student on validation dataset")?;
+    let size_kb = file_size_kb(checkpoint_file(&model_path))?;
+
+    let matrix = confusion_matrix(&student, validation, &eval_device)
+        .context("Cannot calculate student confusion matrix")?;
+    let student_artifacts = Path::new(GUIDE_ARTIFACT_DIR).join("student_training");
     if student_artifacts.exists() {
         fs::remove_dir_all(&student_artifacts)
-            .expect("Cannot clean old student training artifacts");
+            .context("Cannot clean old student training artifacts")?;
     }
-    save_confusion_matrix(
-        &student_artifacts.join("confusion_matrix.csv"),
-        &matrix,
-    )
-    .expect("Cannot save student confusion matrix");
+    save_confusion_matrix(&student_artifacts.join("confusion_matrix.csv"), &matrix)
+        .context("Cannot save student confusion matrix")?;
 
+    let (accuracy, loss, eval_ms) = (eval.metrics.accuracy, eval.metrics.loss, eval.elapsed_ms);
     println!("StudentCNN (baseline F32):");
     println!("  accuracy = {accuracy:.6}");
     println!("  loss     = {loss:.6}");
     println!("  eval     = {eval_ms:.1} ms");
     println!("  size     = {size_kb:.2} KB ({model_path}.bpk)");
 
-    log_experiment_csv(
-        "baseline_f32",
-        "StudentCNN",
-        "none",
-        "f32",
+    log_experiment_csv(&ExperimentRecord {
+        stage: "baseline_f32",
+        model: "StudentCNN",
+        method: "none",
+        config: "f32",
         accuracy,
         loss,
         eval_ms,
         size_kb,
-    )
-    .expect("Nie udało się zapisać wyniku do experiments_log.csv");
+    })
+    .context(CSV_ERROR)?;
 
     logger
-        .complete_and_save(&model_path, accuracy, loss)
-        .expect("Cannot save experiment JSON");
+        .complete_and_save(&model_path, eval.metrics)
+        .context("Cannot save experiment JSON")
 }
 
-fn main() {
-    let data_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data");
-    let artifact_dir = "./artifacts/fashion_mnist_guide";
+/// Evaluates the saved teacher and the same model with the optimized `fc2`.
+fn evaluate_saved_teacher(data_dir: &Path) -> Result<()> {
+    let device = Device::default();
+    let model_path = artifact(TEACHER_MODEL_NAME);
+    let validation = test_loader(data_dir).context("Cannot find validation set.")?;
 
-    if train_student_requested() {
-        train_student(&data_dir, artifact_dir);
-        return;
-    }
+    let model = load_teacher(Path::new(&model_path), &device)?;
+    let size_kb = file_size_kb(checkpoint_file(&model_path))?;
 
-    if eval_only_requested()
-        && std::path::Path::new("./artifacts/fashion_mnist_guide/teacher_model.bpk").exists()
-    {
-        let device = Device::default();
-        let model_path = format!("{artifact_dir}/teacher_model");
-        let optimized_path = format!("{artifact_dir}/fc2_llm_optimized.json");
-        let model = TeacherCNN::init(&device).load_file(&model_path);
-        let size_kb = file_size_kb(format!("{model_path}.bpk"));
+    let baseline = evaluate_timed(&model, validation.clone(), &device)
+        .context("Nie udało się ocenić zapisanego modelu")?;
+    log_experiment_csv(&ExperimentRecord {
+        stage: "baseline_f32",
+        model: "TeacherCNN",
+        method: "none",
+        config: "f32",
+        accuracy: baseline.metrics.accuracy,
+        loss: baseline.metrics.loss,
+        eval_ms: baseline.elapsed_ms,
+        size_kb,
+    })
+    .context(CSV_ERROR)?;
 
-        let (baseline_accuracy, baseline_loss, baseline_ms) =
-            evaluate_timed(&model, validation_loader(&data_dir), &device)
-                .expect("Nie udało się ocenić zapisanego modelu");
-        log_experiment_csv(
-            "baseline_f32",
-            "TeacherCNN",
-            "none",
-            "f32",
-            baseline_accuracy,
-            baseline_loss,
-            baseline_ms,
-            size_kb,
-        )
-        .expect("Nie udało się zapisać wyniku do experiments_log.csv");
+    let optimized_model =
+        weight_exporter::apply_llm_weights_fc2(model, artifact(FC2_OPTIMIZED_FILE), &device)
+            .context("Nie udało się wczytać zoptymalizowanych wag fc2")?;
+    let optimized = evaluate_timed(&optimized_model, validation, &device)
+        .context("Nie udało się ocenić modelu po modyfikacji fc2")?;
+    log_experiment_csv(&ExperimentRecord {
+        stage: "fc2_modified",
+        model: "TeacherCNN",
+        method: "llm_fc2",
+        config: FC2_OPTIMIZED_FILE,
+        accuracy: optimized.metrics.accuracy,
+        loss: optimized.metrics.loss,
+        eval_ms: optimized.elapsed_ms,
+        size_kb,
+    })
+    .context(CSV_ERROR)?;
 
-        let optimized_model = weight_exporter::apply_llm_weights_fc2(
-            model,
-            &optimized_path,
-            &device,
-        )
-        .expect("Nie udało się wczytać zoptymalizowanych wag fc2");
-        let (optimized_accuracy, optimized_loss, optimized_ms) =
-            evaluate_timed(&optimized_model, validation_loader(&data_dir), &device)
-                .expect("Nie udało się ocenić modelu po modyfikacji fc2");
-        log_experiment_csv(
-            "fc2_modified",
-            "TeacherCNN",
-            "llm_fc2",
-            "fc2_llm_optimized.json",
-            optimized_accuracy,
-            optimized_loss,
-            optimized_ms,
-            size_kb,
-        )
-        .expect("Nie udało się zapisać wyniku do experiments_log.csv");
+    println!(
+        "FC2 przed modyfikacją: accuracy = {:.6}, loss = {:.6}, eval = {:.1} ms",
+        baseline.metrics.accuracy, baseline.metrics.loss, baseline.elapsed_ms
+    );
+    println!(
+        "FC2 po modyfikacji:    accuracy = {:.6}, loss = {:.6}, eval = {:.1} ms",
+        optimized.metrics.accuracy, optimized.metrics.loss, optimized.elapsed_ms
+    );
+    Ok(())
+}
 
-        println!("FC2 przed modyfikacją: accuracy = {baseline_accuracy:.6}, loss = {baseline_loss:.6}, eval = {baseline_ms:.1} ms");
-        println!("FC2 po modyfikacji:    accuracy = {optimized_accuracy:.6}, loss = {optimized_loss:.6}, eval = {optimized_ms:.1} ms");
-        return;
-    }
+/// Compares a saved teacher with the same model after loading a layer from JSON.
+fn compare_layer_weights(data_dir: &Path, options: &CompareOptions) -> Result<()> {
+    let device = Device::default();
+    let validation = test_loader(data_dir).context("Cannot find validation set.")?;
+    let model = load_teacher(Path::new(&options.model), &device)?;
 
-    if let Some((model_path, weights_path)) = compare_options() {
-        let device = Device::default();
-        let valid_loader = validation_loader(&data_dir);
-        let model = TeacherCNN::init(&device).load_file(&model_path);
+    let baseline = evaluate_classifier(&model, validation.clone(), &device)
+        .context("Nie udało się ocenić modelu bazowego")?;
+    let modified_model = weight_exporter::apply_llm_weights(model, &options.weights, &device)
+        .context("Nie udało się wczytać zmodyfikowanych wag")?;
+    let modified = evaluate_classifier(&modified_model, validation, &device)
+        .context("Nie udało się ocenić modelu po modyfikacji")?;
 
-        let (baseline_accuracy, baseline_loss) =
-            evaluate(&model, valid_loader.clone(), &device)
-                .expect("Nie udało się ocenić modelu bazowego");
+    println!(
+        "Model bazowy:      accuracy = {:.4}, loss = {:.6}",
+        baseline.accuracy, baseline.loss
+    );
+    println!(
+        "Model zmodyfikowany: accuracy = {:.4}, loss = {:.6}",
+        modified.accuracy, modified.loss
+    );
+    println!(
+        "Zmiana accuracy: {:+.4} ({:+.2} pp)",
+        modified.accuracy - baseline.accuracy,
+        (modified.accuracy - baseline.accuracy) * 100.0
+    );
+    println!("Zmiana loss:     {:+.6}", modified.loss - baseline.loss);
+    Ok(())
+}
 
-        let modified_model = weight_exporter::apply_llm_weights(
-            model,
-            &weights_path,
-            &device,
-        )
-        .expect("Nie udało się wczytać zmodyfikowanych wag");
-
-        let (modified_accuracy, modified_loss) =
-            evaluate(&modified_model, valid_loader, &device)
-                .expect("Nie udało się ocenić modelu po modyfikacji");
-
-        println!("Model bazowy:      accuracy = {baseline_accuracy:.4}, loss = {baseline_loss:.6}");
-        println!("Model zmodyfikowany: accuracy = {modified_accuracy:.4}, loss = {modified_loss:.6}");
-        println!(
-            "Zmiana accuracy: {:+.4} ({:+.2} pp)",
-            modified_accuracy - baseline_accuracy,
-            (modified_accuracy - baseline_accuracy) * 100.0
-        );
-        println!(
-            "Zmiana loss:     {:+.6}",
-            modified_loss - baseline_loss
-        );
-        return;
-    }
-
+/// Trains `TeacherCNN`, saves it together with the `fc2` export and the run summary.
+fn train_teacher(data_dir: &Path, export: Option<&ExportOptions>) -> Result<()> {
     let device = Device::default().autodiff();
-    let exp_name = "teacher_cnn_adam";
+    let hyperparameters = Hyperparameters::default();
+    let model_path = artifact(TEACHER_MODEL_NAME);
 
     let mut logger = ExperimentLogger::new(
-        exp_name,
-        artifact_dir,
-        EPOCH_NUMBER,
-        BATCH_SIZE,
-        LEARNING_RATE,
-        "Adam",
-        WORKERS,
-        SEED,
-        format!("{:?}", device),
+        "teacher_cnn_adam",
+        GUIDE_ARTIFACT_DIR,
+        hyperparameters.clone(),
+        format!("{device:?}"),
     );
-
-    let train_dataset = FashionMnistDataset::new(
-        data_dir.join("train-images-idx3-ubyte"),
-        data_dir.join("train-labels-idx1-ubyte"),
-    )
-        .expect("Cannot find training set.");
-
-    let valid_dataset = FashionMnistDataset::new(
-        data_dir.join("t10k-images-idx3-ubyte"),
-        data_dir.join("t10k-labels-idx1-ubyte"),
-    )
-        .expect("Cannot find validation set.");
-
-    let batcher_train = FashionMnistBatcher::new();
-    let batcher_valid = FashionMnistBatcher::new();
-
-    let dataloader_train = DataLoaderBuilder::new(batcher_train)
-        .batch_size(BATCH_SIZE)
-        .shuffle(SEED)
-        .num_workers(WORKERS)
-        .build(train_dataset);
-
-    let dataloader_valid = DataLoaderBuilder::new(batcher_valid)
-        .batch_size(BATCH_SIZE)
-        .num_workers(WORKERS)
-        .build(valid_dataset);
-
-    let model = TeacherCNN::init(&device);
-    let optimizer = AdamConfig::new()
-        .with_weight_decay(Some(WeightDecayConfig::new(1e-4)))
-        .init();
-    let scheduler = ModuleLrSchedulerConfig::new(LEARNING_RATE.into())
-        .init()
-        .expect("Cannot create scheduler");
-
-    let training = SupervisedTraining::new(
-        artifact_dir,
-        dataloader_train,
-        dataloader_valid.clone(),
-    )
-        .metric_train_numeric(AccuracyMetric::new())
-        .metric_valid_numeric(AccuracyMetric::new())
-        .metric_train_numeric(LossMetric::new())
-        .metric_valid_numeric(LossMetric::new())
-        .metric_valid_numeric(IterationSpeedMetric::new())
-        .num_epochs(EPOCH_NUMBER);
+    let train = train_loader(data_dir).context("Cannot find training set.")?;
+    let validation = test_loader(data_dir).context("Cannot find validation set.")?;
 
     logger.start();
+    let trained = train_supervised(
+        TeacherCNN::init(&device),
+        &hyperparameters,
+        GUIDE_ARTIFACT_DIR,
+        train,
+        validation.clone(),
+    )?;
+    save_model(&trained, Path::new(&model_path)).context("Cannot save model")?;
 
-    let model_trained = training.launch(Learner::new(model, optimizer, scheduler));
-
-    let model_path = format!("{}/teacher_model", artifact_dir);
-    model_trained
-        .model
-        .clone()
-        .save_file(&model_path)
-        .expect("Cannot save model");
-
-    let fc2_input_path = format!("{}/fc2_input.json", artifact_dir);
-    weight_exporter::export_fc2_to_json(&model_trained.model, &fc2_input_path)
-        .expect("Nie udało się wyeksportować wag fc2");
-
-    if let Some((layer, output)) = export_options() {
-        weight_exporter::export_layer_to_json(&model_trained.model, &layer, &output)
-            .expect("Nie udało się wyeksportować wag warstwy");
+    weight_exporter::export_fc2_to_json(&trained, artifact(FC2_INPUT_FILE))
+        .context("Nie udało się wyeksportować wag fc2")?;
+    if let Some(ExportOptions { layer, output }) = export {
+        weight_exporter::export_layer_to_json(&trained, layer, output)
+            .context("Nie udało się wyeksportować wag warstwy")?;
         println!("Wagi warstwy {layer} zapisano w: {output}");
     }
 
-    let (valid_accuracy, valid_loss) =
-        evaluate(&model_trained.model, dataloader_valid, &device)
-            .expect("Cannot evaluate validation dataset");
+    let valid = evaluate_classifier(&trained, validation.clone(), &device)
+        .context("Cannot evaluate validation dataset")?;
 
-    let fc2_optimized_path = format!("{}/fc2_llm_optimized.json", artifact_dir);
-    if std::path::Path::new(&fc2_optimized_path).exists() {
-        let optimized_model = weight_exporter::apply_llm_weights_fc2(
-            model_trained.model.clone(),
-            &fc2_optimized_path,
-            &device,
-        )
-        .expect("Nie udało się wczytać zoptymalizowanych wag fc2");
-        let (optimized_accuracy, optimized_loss) =
-            evaluate(&optimized_model, validation_loader(&data_dir), &device)
-                .expect("Nie udało się ocenić modelu po modyfikacji fc2");
+    let fc2_optimized_path = artifact(FC2_OPTIMIZED_FILE);
+    if Path::new(&fc2_optimized_path).exists() {
+        let optimized_model =
+            weight_exporter::apply_llm_weights_fc2(trained.clone(), &fc2_optimized_path, &device)
+                .context("Nie udało się wczytać zoptymalizowanych wag fc2")?;
+        let optimized = evaluate_classifier(&optimized_model, validation, &device)
+            .context("Nie udało się ocenić modelu po modyfikacji fc2")?;
 
         println!(
-            "FC2 przed modyfikacją: accuracy = {valid_accuracy:.4}, loss = {valid_loss:.6}"
+            "FC2 przed modyfikacją: accuracy = {:.4}, loss = {:.6}",
+            valid.accuracy, valid.loss
         );
         println!(
-            "FC2 po modyfikacji:    accuracy = {optimized_accuracy:.4}, loss = {optimized_loss:.6}"
+            "FC2 po modyfikacji:    accuracy = {:.4}, loss = {:.6}",
+            optimized.accuracy, optimized.loss
         );
     }
 
     logger
-        .complete_and_save(&model_path, valid_accuracy, valid_loss)
-        .expect("Cannot save experiment JSON");
+        .complete_and_save(&model_path, valid)
+        .context("Cannot save experiment JSON")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Cli {
+        let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+        Cli::parse(&args)
+    }
+
+    #[test]
+    fn no_arguments_select_plain_teacher_training() {
+        assert_eq!(
+            parse(&[]),
+            Cli {
+                train_student: false,
+                eval_only: false,
+                compare: None,
+                export: None,
+            }
+        );
+    }
+
+    #[test]
+    fn mode_flags_are_detected_anywhere() {
+        assert!(parse(&["--train-student"]).train_student);
+        assert!(parse(&["--compare", "--eval-only"]).eval_only);
+        assert!(!parse(&["--eval-only"]).train_student);
+    }
+
+    #[test]
+    fn export_defaults_to_the_layer_weights_file() {
+        assert_eq!(
+            parse(&["--export-layer", "conv1"]).export,
+            Some(ExportOptions {
+                layer: "conv1".into(),
+                output: "./artifacts/layer_weights.json".into(),
+            })
+        );
+        assert_eq!(
+            parse(&["--output", "out.json", "--export-layer", "linear1"]).export,
+            Some(ExportOptions {
+                layer: "linear1".into(),
+                output: "out.json".into(),
+            })
+        );
+        // `--output` alone does not request an export.
+        assert_eq!(parse(&["--output", "out.json"]).export, None);
+    }
+
+    #[test]
+    fn compare_defaults_to_the_saved_teacher_and_conv1() {
+        assert_eq!(
+            parse(&["--compare"]).compare,
+            Some(CompareOptions {
+                model: "./artifacts/fashion_mnist_guide/teacher_model.bpk".into(),
+                weights: "./artifacts/conv1.json".into(),
+            })
+        );
+        assert_eq!(
+            parse(&["--compare", "--model", "m.bpk", "--weights", "w.json"]).compare,
+            Some(CompareOptions {
+                model: "m.bpk".into(),
+                weights: "w.json".into(),
+            })
+        );
+        // `--model` and `--weights` are ignored without `--compare`.
+        assert_eq!(parse(&["--model", "m.bpk"]).compare, None);
+    }
+
+    #[test]
+    fn artifact_paths_match_the_documented_locations() {
+        assert_eq!(
+            artifact(TEACHER_MODEL_NAME),
+            "./artifacts/fashion_mnist_guide/teacher_model"
+        );
+        assert_eq!(
+            checkpoint_file(&artifact(STUDENT_MODEL_NAME)),
+            "./artifacts/fashion_mnist_guide/student_model.bpk"
+        );
+    }
 }

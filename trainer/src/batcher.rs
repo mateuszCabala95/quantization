@@ -1,39 +1,44 @@
-use burn::prelude::*;
+//! Collates Fashion-MNIST items into normalized image/target tensors.
+
 use burn::data::dataloader::batcher::Batcher;
-use crate::dataset::FashionMnistItem;
+use burn::prelude::*;
 use model_core::FashionMnistBatch;
 
-#[derive(Clone)]
+use crate::constants::{IMAGE_HEIGHT, IMAGE_SIZE, IMAGE_WIDTH, PIXEL_MAX};
+use crate::dataset::FashionMnistItem;
+
+#[derive(Clone, Default)]
 pub struct FashionMnistBatcher;
 
-impl FashionMnistBatcher{
-    pub fn new() -> Self{
-        Self {}
+impl FashionMnistBatcher {
+    pub fn new() -> Self {
+        Self
     }
 }
 
-impl Batcher<FashionMnistItem, FashionMnistBatch> for FashionMnistBatcher{
+impl Batcher<FashionMnistItem, FashionMnistBatch> for FashionMnistBatcher {
+    /// Builds `[batch, 1, 28, 28]` images scaled to `[0, 1]` and `[batch]` class indices.
     fn batch(&self, items: Vec<FashionMnistItem>, device: &Device) -> FashionMnistBatch {
         let batch_size = items.len();
 
-        let mut images_vec = Vec::with_capacity(batch_size * 784);
-        let mut targets_vec = Vec::with_capacity(batch_size);
-
-        for item in items.iter() {
-            images_vec.extend(item.image.iter().map(|&b| b as f32));
-            targets_vec.push(item.label as i64);
+        let mut pixels = Vec::with_capacity(batch_size * IMAGE_SIZE);
+        let mut labels = Vec::with_capacity(batch_size);
+        for item in &items {
+            pixels.extend(item.image.iter().map(|&pixel| pixel as f32));
+            labels.push(item.label as i64);
         }
 
-        let images_data = TensorData::new(images_vec, [batch_size * 784]);
-        let targets_data = TensorData::new(targets_vec, [batch_size]);
+        let images = TensorData::new(pixels, [batch_size * IMAGE_SIZE]);
+        let targets = TensorData::new(labels, [batch_size]);
 
-        let images = Tensor::<1>::from_data(images_data, device).reshape([batch_size, 1, 28, 28]) / 255.0;
+        let images = Tensor::<1>::from_data(images, device).reshape([
+            batch_size,
+            1,
+            IMAGE_HEIGHT,
+            IMAGE_WIDTH,
+        ]) / PIXEL_MAX;
+        let targets = Tensor::<1, Int>::from_data(targets, device);
 
-        let targets = Tensor::<1, Int>::from_data(targets_data, device);
-
-        FashionMnistBatch{
-            images,
-            targets
-        }
+        FashionMnistBatch { images, targets }
     }
 }

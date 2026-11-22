@@ -1,14 +1,22 @@
-use burn::prelude::*;
+//! CNN classifiers for Fashion-MNIST (`[batch, 1, 28, 28]` images, 10 classes).
+//!
+//! Burn 0.22.1 modules carry no backend type parameter: the backend is selected
+//! at runtime through the [`Device`] the module is created on.
+
+use burn::nn::loss::CrossEntropyLossConfig;
 use burn::nn::{
+    Dropout, DropoutConfig, Linear, LinearConfig, PaddingConfig2d, Relu,
     conv::{Conv2d, Conv2dConfig},
     pool::{MaxPool2d, MaxPool2dConfig},
-    Dropout, Linear, Relu, LinearConfig, DropoutConfig, PaddingConfig2d
 };
-use burn::nn::loss::CrossEntropyLossConfig;
+use burn::prelude::*;
 use burn::train::{ClassificationOutput, InferenceStep, TrainOutput, TrainStep};
 
 use crate::FashionMnistBatch;
 
+/// Nominal hyperparameters of [`TeacherCNN`].
+///
+/// [`TeacherCNN::init`] builds the architecture with these same fixed values.
 #[derive(Config, Debug)]
 pub struct TeacherCNNConfig {
     #[config(default = 10)]
@@ -17,6 +25,52 @@ pub struct TeacherCNNConfig {
     pub dropout_rate: f64,
 }
 
+/// Cross-entropy loss and classification output shared by both models.
+fn classification_output(logits: Tensor<2>, targets: Tensor<1, Int>) -> ClassificationOutput {
+    let loss = CrossEntropyLossConfig::new()
+        .init(&logits.device())
+        .forward(logits.clone(), targets.clone());
+
+    ClassificationOutput::new(loss, logits, targets)
+}
+
+/// Implements the Burn training and validation steps for a classifier that
+/// exposes `forward(Tensor<4>) -> Tensor<2>`.
+///
+/// Burn 0.22.1 names the validation-side trait `InferenceStep`.
+macro_rules! impl_classification_steps {
+    ($model:ty) => {
+        impl TrainStep for $model {
+            type Input = FashionMnistBatch;
+            type Output = ClassificationOutput;
+
+            fn step(&self, item: Self::Input) -> TrainOutput<Self::Output> {
+                let output = classification_output(self.forward(item.images), item.targets);
+                let grads = output.loss.backward();
+
+                TrainOutput::new(self, grads, output)
+            }
+        }
+
+        impl InferenceStep for $model {
+            type Input = FashionMnistBatch;
+            type Output = ClassificationOutput;
+
+            fn step(&self, item: Self::Input) -> Self::Output {
+                classification_output(self.forward(item.images), item.targets)
+            }
+        }
+    };
+}
+
+/// Teacher network: two 2x2 convolutions without padding and a 512-unit hidden layer.
+///
+/// ```text
+/// conv1   Conv2d(1 -> 64,   2x2) + ReLU + MaxPool2d(2x2)   28 -> 27 -> 13
+/// conv2   Conv2d(64 -> 128, 2x2) + ReLU + MaxPool2d(2x2)   13 -> 12 -> 6
+/// linear1 Linear(128 * 6 * 6 = 4608 -> 512) + ReLU + Dropout(0.5)
+/// linear2 Linear(512 -> 10)
+/// ```
 #[derive(Module, Debug)]
 pub struct TeacherCNN {
     conv1: Conv2d,
@@ -33,6 +87,12 @@ pub struct TeacherCNN {
 }
 
 impl TeacherCNN {
+    /// Names of the layers that own a weight tensor, in forward order.
+    ///
+    /// They double as the module path segments reported by Burn's visitors and
+    /// mappers, and as the keys of every per-layer metric.
+    pub const WEIGHT_LAYERS: [&'static str; 4] = ["conv1", "conv2", "linear1", "linear2"];
+
     pub fn conv1(&self) -> &Conv2d {
         &self.conv1
     }
@@ -66,80 +126,51 @@ impl TeacherCNN {
     }
 
     pub fn init(device: &Device) -> Self {
-       TeacherCNN{
-           conv1: Conv2dConfig::new([1, 64], [2,2]).init(device),
-           pool1: MaxPool2dConfig::new([2,2]).init(),
+        TeacherCNN {
+            conv1: Conv2dConfig::new([1, 64], [2, 2]).init(device),
+            pool1: MaxPool2dConfig::new([2, 2]).init(),
 
-           conv2: Conv2dConfig::new([64, 128], [2,2]).init(device),
-           pool2: MaxPool2dConfig::new([2,2]).init(),
+            conv2: Conv2dConfig::new([64, 128], [2, 2]).init(device),
+            pool2: MaxPool2dConfig::new([2, 2]).init(),
 
-           linear1: LinearConfig::new(6*6*128, 512).init(device),
-           dropout: DropoutConfig::new(0.5).init(),
-           linear2: LinearConfig::new(512,10).init(device),
+            linear1: LinearConfig::new(6 * 6 * 128, 512).init(device),
+            dropout: DropoutConfig::new(0.5).init(),
+            linear2: LinearConfig::new(512, 10).init(device),
 
-           activation: Relu::new()
-       }
+            activation: Relu::new(),
+        }
     }
 
+    /// Maps `[batch, 1, 28, 28]` images to `[batch, 10]` logits.
     pub fn forward(&self, images: Tensor<4>) -> Tensor<2> {
+        let x = self.conv1.forward(images);
+        let x = self.activation.forward(x);
+        let x = self.pool1.forward(x);
 
-        // Layer 1
-        let channel = self.conv1.forward(images);
-        let channel = self.activation.forward(channel);
-        let channel = self.pool1.forward(channel);
+        let x = self.conv2.forward(x);
+        let x = self.activation.forward(x);
+        let x = self.pool2.forward(x);
 
-        //Layer 2
-        let channel = self.conv2.forward(channel);
-        let channel = self.activation.forward(channel);
-        let channel = self.pool2.forward(channel);
+        let x = x.flatten::<2>(1, 3);
 
-        let channel = channel.flatten::<2>(1,3);
+        let x = self.linear1.forward(x);
+        let x = self.activation.forward(x);
+        let x = self.dropout.forward(x);
 
-        //Layer 3
-        let channel = self.linear1.forward(channel);
-        let channel = self.activation.forward(channel);
-        let channel = self.dropout.forward(channel);
-
-        self.linear2.forward(channel)
+        self.linear2.forward(x)
     }
 }
 
-impl TrainStep for TeacherCNN {
-    type Input = FashionMnistBatch;
-    type Output = ClassificationOutput;
+impl_classification_steps!(TeacherCNN);
 
-    fn step(&self, item: Self::Input) -> TrainOutput<Self::Output> {
-        let prediction = self.forward(item.images);
-
-        let loss = CrossEntropyLossConfig::new()
-            .init(&prediction.device())
-            .forward(prediction.clone(), item.targets.clone());
-
-        let grads = loss.backward();
-
-        TrainOutput::new(
-            self,
-            grads,
-            ClassificationOutput::new(loss, prediction, item.targets)
-        )
-    }
-}
-
-impl InferenceStep for TeacherCNN {
-    type Input = FashionMnistBatch;
-    type Output = ClassificationOutput;
-
-    fn step(&self, item: Self::Input) -> Self::Output {
-        let prediction = self.forward(item.images);
-
-        let loss = CrossEntropyLossConfig::new()
-            .init(&prediction.device())
-            .forward(prediction.clone(), item.targets.clone());
-
-        ClassificationOutput::new(loss, prediction, item.targets)
-    }
-}
-
+/// Student network: a markedly smaller counterpart of [`TeacherCNN`].
+///
+/// ```text
+/// conv1   Conv2d(1 -> 16,  3x3, padding 1) + ReLU + MaxPool2d(2x2)   28 -> 14
+/// conv2   Conv2d(16 -> 32, 3x3, padding 1) + ReLU + MaxPool2d(2x2)   14 -> 7
+/// linear1 Linear(32 * 7 * 7 = 1568 -> 128) + ReLU
+/// linear2 Linear(128 -> 10)
+/// ```
 #[derive(Module, Debug)]
 pub struct StudentCNN {
     conv1: Conv2d,
@@ -196,14 +227,17 @@ impl StudentCNN {
     }
 
     pub fn init(device: &Device) -> Self {
+        // Burn 0.22.1 takes explicit padding as (top, left, bottom, right).
+        let same_padding = PaddingConfig2d::Explicit(1, 1, 1, 1);
+
         StudentCNN {
             conv1: Conv2dConfig::new([1, 16], [3, 3])
-                .with_padding(PaddingConfig2d::Explicit(1, 1, 1, 1))
+                .with_padding(same_padding.clone())
                 .init(device),
             pool1: MaxPool2dConfig::new([2, 2]).init(),
 
             conv2: Conv2dConfig::new([16, 32], [3, 3])
-                .with_padding(PaddingConfig2d::Explicit(1, 1, 1, 1))
+                .with_padding(same_padding)
                 .init(device),
             pool2: MaxPool2dConfig::new([2, 2]).init(),
 
@@ -214,59 +248,23 @@ impl StudentCNN {
         }
     }
 
+    /// Maps `[batch, 1, 28, 28]` images to `[batch, 10]` logits.
     pub fn forward(&self, images: Tensor<4>) -> Tensor<2> {
-        // Layer 1
-        let channel = self.conv1.forward(images);
-        let channel = self.activation.forward(channel);
-        let channel = self.pool1.forward(channel);
+        let x = self.conv1.forward(images);
+        let x = self.activation.forward(x);
+        let x = self.pool1.forward(x);
 
-        // Layer 2
-        let channel = self.conv2.forward(channel);
-        let channel = self.activation.forward(channel);
-        let channel = self.pool2.forward(channel);
+        let x = self.conv2.forward(x);
+        let x = self.activation.forward(x);
+        let x = self.pool2.forward(x);
 
-        let channel = channel.flatten::<2>(1, 3);
+        let x = x.flatten::<2>(1, 3);
 
-        // Layer 3
-        let channel = self.linear1.forward(channel);
-        let channel = self.activation.forward(channel);
+        let x = self.linear1.forward(x);
+        let x = self.activation.forward(x);
 
-        self.linear2.forward(channel)
+        self.linear2.forward(x)
     }
 }
 
-impl TrainStep for StudentCNN {
-    type Input = FashionMnistBatch;
-    type Output = ClassificationOutput;
-
-    fn step(&self, item: Self::Input) -> TrainOutput<Self::Output> {
-        let prediction = self.forward(item.images);
-
-        let loss = CrossEntropyLossConfig::new()
-            .init(&prediction.device())
-            .forward(prediction.clone(), item.targets.clone());
-
-        let grads = loss.backward();
-
-        TrainOutput::new(
-            self,
-            grads,
-            ClassificationOutput::new(loss, prediction, item.targets)
-        )
-    }
-}
-
-impl InferenceStep for StudentCNN {
-    type Input = FashionMnistBatch;
-    type Output = ClassificationOutput;
-
-    fn step(&self, item: Self::Input) -> Self::Output {
-        let prediction = self.forward(item.images);
-
-        let loss = CrossEntropyLossConfig::new()
-            .init(&prediction.device())
-            .forward(prediction.clone(), item.targets.clone());
-
-        ClassificationOutput::new(loss, prediction, item.targets)
-    }
-}
+impl_classification_steps!(StudentCNN);

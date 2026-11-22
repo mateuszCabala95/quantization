@@ -6850,6 +6850,7 @@ dependencies = [
 name = "trainer"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "burn",
  "model_core",
  "rmp-serde",
