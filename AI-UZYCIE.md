@@ -72,3 +72,61 @@ Opracuj analizę w oparciu o następujące obszary:
 - Unikaj ogólników i wprowadzeń dla początkujących — pisz precyzyjnym językiem inżynierskim.
 - Użyj prostych diagramów tekstowych (ASCII) ilustrujących układ wag w tensorze oraz macierzy przed i po obu typach przycinania.
 - Zestaw główne kompromisy (rozmiar dyskowy, zużycie RAM/VRAM, rzeczywiste latency, trudność implementacji, spadek accuracy, wymagania sprzętowe) w tabeli porównawczej.
+
+Claude Fable 5.2:
+Wciel się w rolę Principal Rust & Software Architecta. Przeprowadź **kompleksowy refaktoring** całego repozytorium (`model_core`, `trainer`, `notebooks`), poprawiając czytelność, modularyzację, idiomatyczność kodu — **przy 100% zachowaniu dotychczasowej logiki biznesowej, matematycznej i formatów wyjściowych**.
+
+---
+
+### Złota zasada: Niezmienniki, których NIE WOLNO naruszyć
+Podczas refaktoringu traktuj poniższe elementy jako nienaruszalne kontrakty (nie „upraszczaj” ich w sposób zmieniający wyniki):
+1. **Matematyka i zaokrąglanie:** Zachowaj identyczne wyznaczanie progów kwantylowych w pruningu, identyczne wzory skal (`MinMax` i `AbsMean`) oraz zaokrąglanie połówkowe od zera (*half-away-from-zero*) w kwantyzacji, aby wyniki zgadzały się bit w bit z `notebooks/verify_metrics.py`.
+2. **Obejścia specyficzne dla Burn `0.22.1` (`wgpu`):**
+   - W `MaskEnforcer` zachowaj operację na wewnętrznym tensorze (`into_inner()` $\rightarrow$ `mask_fill` $\rightarrow$ `Tensor::from_inner` $\rightarrow$ `require_grad()`).
+   - W `quant_int8_per_tensor` zachowaj hybrydowe wykonanie (natywne `Q8S` dla `linear1` + *fake-quant* dla `conv1`, `conv2`, `linear2` z powodu wymogu podzielności ostatniego wymiaru przez 4 w `PackedU32`).
+   - W kwantyzacji *per-channel* zachowaj oś wyjściową: oś `0` dla `Conv2d` i oś `1` dla `Linear`.
+3. **Kontrakty plików i CLI:**
+   - Nazwy binarek (`trainer`, `prune_experiment`, `quantize_experiment`) oraz komendy z `COMMANDS.md` muszą działać bez zmian.
+   - Struktura i klucze plików JSON w `artifacts/metrics/` oraz format binarny `.mpk` (MessagePack dla INT8/INT4/INT2) muszą pozostać w 100% kompatybilne wstecz z istniejącymi artefaktami.
+
+---
+
+### Zakres refaktoringu — część 1: Rust (`trainer/` oraz `model_core/`)
+
+1. **Dekompozycja monolitycznego `trainer/src/bin/quantize_experiment.rs` (~23 KB):**
+   - Wydziel logikę domenową z binarki do dedykowanego modułu bibliotecznego `trainer/src/quantization/` podzielonego na spójne pliki:
+      - `mod.rs` — publiczne API i typy konfiguracyjne wariantów (`QuantVariant`, `CalibrationMethod`, `Granularity`),
+      - `math.rs` — wyznaczanie skal (`MinMax`, `AbsMean`), kwantyzacja symetryczna, dekwantyzacja, liczenie MSE/SSE,
+      - `fake_quant.rs` — `ModuleMapper` aplikujący kwantyzację na warstwy wagowe z pominięciem biasów,
+      - `bitpack.rs` — pakowanie i rozpakowywanie bitowe (`INT8` 1B, `INT4` 2 wagi/B, `INT2` 4 wagi/B),
+      - `checkpoint.rs` — serializacja i deserializacja własnego formatu MessagePack `.mpk`.
+   - Sam plik `trainer/src/bin/quantize_experiment.rs` zredukuj do cienkiego orkiestratora (< 250 linii) wywołującego funkcje z biblioteki `trainer`.
+
+2. **Ujednolicenie wspólnej infrastruktury eksperymentów (`trainer/src/experiment.rs` i `constants.rs`):**
+   - Usuń duplikację między `prune_experiment.rs`, `quantize_experiment.rs` oraz `main.rs` (wspólne funkcje pomiaru rozmiaru po kompresji `zstd`, zapisu plików JSON, formatowania tabel podsumowujących w konsoli oraz centralna konfiguracja ścieżek `artifacts/checkpoints` i `artifacts/metrics` w `constants.rs`).
+   - Uporządkuj `trainer/src/main.rs` (~18 KB), wydzielając pętlę treningową/walidacyjną i konfigurację hiperparametrów do przejrzystych struktur.
+
+3. **Obsługa błędów i dokumentacja wewnętrzna:**
+   - Zastąp luźne `.unwrap()` w operacjach I/O i serializacji czytelną obsługą błędów (`Result` z kontekstem), zachowując panikę wyłącznie na wewnętrznych asercjach spójności matematycznej (*round-trip*).
+   - Dodaj zwięzłe komentarze dokumentacyjne (`///`) przy funkcjach i strukturach, wyjaśniające powody przyjętych rozwiązań dla Burn `0.22.1`.
+   - 
+---
+
+### Zakres refaktoringu — część 2: Python (`notebooks/`)
+
+1. **Uporządkowanie `notebooks/benchmark_data.py` oraz `notebooks/verify_metrics.py`:**
+   - Dodaj pełne adnotacje typów (`typing`, `dataclasses` / `TypedDict`) dla struktur wczytywanych z `pruning_results.json` i `quantization_results.json`.
+   - Wyeliminuj powtórzony kod dekodowania plików `.mpk` i rozpakowywania bitowego — `verify_metrics.py` powinien korzystać ze wspólnych funkcji pomocniczych z `benchmark_data.py`.
+   - Upewnij się, że `notebooks/compression_benchmark.ipynb` korzysta z czystego API `benchmark_data.py` bez duplikowania logiki parsowania w komórkach.
+
+---
+
+### Sposób pracy i kryteria odbioru
+1. Najpierw przejrzyj obecne pliki i przedstaw krótki plan zmian (lista nowych/zmodyfikowanych plików), a następnie wykonaj refaktoring krok po kroku.
+2. Po zakończeniu zmian zweryfikuj całość następującymi komendami (wszystkie muszą przejść bez błędów i ostrzeżeń):
+   - `cargo check --workspace --all-targets`
+   - `cargo clippy --workspace --all-targets`
+   - `cargo test --workspace`
+   - `python notebooks/verify_metrics.py` (na istniejących plikach w `artifacts/` — potwierdzenie 100% kompatybilności wstecznej)
+   - `jupyter nbconvert --to notebook --execute --inplace notebooks/compression_benchmark.ipynb`
+3. Zaktualizuj `COMMANDS.md`, jeśli dodałeś nowe komendy testowe (np. `cargo test --workspace`), nie zmieniając istniejących komend uruchamiania eksperymentów.

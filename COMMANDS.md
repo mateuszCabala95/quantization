@@ -107,3 +107,30 @@ artifacts/fashion_mnist_guide/experiments_log.csv
 
 Plik zawiera m.in. etap, model, metodę, accuracy, loss, czas ewaluacji
 oraz rozmiar artefaktu modelu.
+
+## Weryfikacja po zmianach w kodzie
+
+Kompilacja wszystkich celów (biblioteki, binarki, testy), lint i testy
+jednostkowe. Testy nie wymagają GPU ani danych Fashion-MNIST; test zgodności
+wstecznej checkpointów `.mpk` czyta pliki z `artifacts/checkpoints`, jeśli
+istnieją, i jest pomijany, gdy ich nie ma.
+
+```powershell
+cargo check --workspace --all-targets
+cargo clippy --workspace --all-targets
+cargo test --workspace
+```
+
+Spójność istniejących artefaktów z `artifacts/metrics` i `artifacts/checkpoints`
+(wymaga środowiska z `notebooks/requirements.txt`; kod wyjścia `1`, gdy
+którakolwiek kontrola się nie powiedzie):
+
+```powershell
+python notebooks/verify_metrics.py
+```
+
+Ponowne wykonanie notebooka z wykresami i tabelami:
+
+```powershell
+jupyter nbconvert --to notebook --execute --inplace notebooks/compression_benchmark.ipynb
+```
